@@ -677,6 +677,30 @@ function getAiResponseContent(data: unknown): string {
   return '';
 }
 
+function describeEmptyAiContent(data: unknown): Error {
+  const response = data as {
+    choices?: Array<{
+      finish_reason?: unknown;
+      message?: {
+        reasoning?: unknown;
+      };
+    }>;
+  };
+  const choice = response.choices?.[0];
+  const finishReason = typeof choice?.finish_reason === 'string' ? choice.finish_reason : '';
+  const hasReasoning = Boolean(choice?.message && 'reasoning' in choice.message);
+
+  if (finishReason === 'length') {
+    return new Error('AI 没有返回正式答案：当前模型把 token 用在推理过程里，达到长度上限后 content 为空。建议切换非推理模型，或单独为写作建议配置更稳定的模型。');
+  }
+
+  if (hasReasoning) {
+    return new Error('AI 没有返回正式答案：模型只返回了 reasoning，没有返回 content。建议切换非推理模型。');
+  }
+
+  return new Error('AI response is empty');
+}
+
 async function loadAiRequirements(): Promise<string> {
   try {
     const response = await fetch(AI_REQUIREMENTS_PATH, { cache: 'no-store' });
@@ -875,7 +899,7 @@ async function analyzeTitleCategories(items: ContentItem[], config: PlatformConf
 
   const data = await response.json();
   const content = getAiResponseContent(data);
-  if (!content) throw new Error('AI response is empty');
+  if (!content) throw describeEmptyAiContent(data);
 
   const parsed = JSON.parse(extractJsonObject(content));
   const analysis = normalizeTitleAnalysis(parsed, payloadItems);
@@ -1108,6 +1132,18 @@ function buildNextArticleBrief(platformSummaries: PlatformSummary[]): string {
     .join('\n\n');
 }
 
+function buildNextArticleRequirements(): string {
+  const concise = [
+    '建议依据必须来自这些数据：文章在公众号和小红书的总阅读量/观看量、公众号阅读完成率、小红书观看时长、公众号阅读后关注人数、小红书点赞量、评论量、收藏量、转发量。',
+    '主题：给出一个明确的写作主题，并说明建议依据。可以说明某类文章符合粉丝口味、数据表现好，所以可以继续写；如果历史内容里小说 skill、Figma 入门、AI 工具教程等表现好，可以建议继续介绍其他 skill 或继续做同类教程，但必须说明数据依据。',
+    '标题：给 1-3 个标题。标题必须围绕建议主题命名，每个标题都要说明为什么这样起。',
+    '封面图：说明封面大概用什么画面、元素、对比关系或视觉重点，才更容易吸引人点击。',
+    '写作思路：给作者参考灵感，不是强制大纲。说明先写什么，再写什么，从哪些方面介绍，重点是什么。',
+  ];
+
+  return concise.join('\n');
+}
+
 function extractNamedSection(text: string, currentName: string, nextNames: string[]): string {
   const bold = '\\*{0,2}';
   const current = new RegExp(`(?:^|\\n)\\s*(?:#{1,3}\\s*)?${bold}${currentName}${bold}\\s*[:：]?\\s*`, 'i');
@@ -1170,8 +1206,6 @@ function parseNextArticleSuggestionText(content: string): NextArticleSuggestion 
 async function analyzeNextArticleSuggestion(
   itemsByPlatform: Record<Platform, ContentItem[]>,
 ): Promise<NextArticleSuggestion> {
-  const allRequirements = await loadAiRequirements();
-  const requirements = extractNamedSection(allRequirements, '下一篇文章写作建议', ['阅读完成率分析']);
   const aiConfig = await loadAiModelConfig();
   const platformSummaries: PlatformSummary[] = (Object.keys(platformConfigs) as Platform[]).map((platformId) => {
     const config = platformConfigs[platformId];
@@ -1190,7 +1224,7 @@ async function analyzeNextArticleSuggestion(
       topByPrimary: platformItems
         .slice()
         .sort((a, b) => b.primaryCount - a.primaryCount)
-        .slice(0, 5)
+        .slice(0, 3)
         .map((item) => ({
           title: item.title,
           primaryCount: item.primaryCount,
@@ -1205,10 +1239,11 @@ async function analyzeNextArticleSuggestion(
   });
 
   const dataBrief = buildNextArticleBrief(platformSummaries);
-  const prompt = `基于以下数据，给出下一篇文章写作建议。用自然语言输出，不要返回 JSON，按"主题、标题、封面图、写作思路"四个小标题组织。如果某方向只是单篇拉高，要直接说明。
+  const prompt = `请基于下面的简报，给出下一篇文章写作建议。
+要求：按"主题、标题、封面图、写作思路"四个小标题输出；不要返回 JSON；说清楚建议依据，语气像给作者提供参考灵感。
 
 补充要求：
-${requirements}
+${buildNextArticleRequirements()}
 
 数据：
 ${dataBrief}`;
@@ -1216,12 +1251,16 @@ ${dataBrief}`;
   const response = await fetchAiChat(aiConfig, {
       model: aiConfig.model,
       temperature: 0.7,
+      reasoning: {
+        max_tokens: 300,
+        exclude: true,
+      },
       max_tokens: 1200,
       messages: [
         {
           role: 'system',
           content:
-            '你是中文内容选题顾问。你的任务是根据公众号和小红书数据，给作者下一篇文章的选题、标题、封面图和写作思路建议。请说人话，给明确依据。',
+            '你是中文内容选题顾问。先简短判断数据，再直接给下一篇文章的主题、标题、封面图和写作思路。不要输出思考过程。',
         },
         {
           role: 'user',
@@ -1236,7 +1275,7 @@ ${dataBrief}`;
 
   const data = await response.json();
   const content = getAiResponseContent(data);
-  if (!content) throw new Error('AI response is empty');
+  if (!content) throw describeEmptyAiContent(data);
 
   try {
     return normalizeNextArticleSuggestion(JSON.parse(extractJsonObject(content)));
